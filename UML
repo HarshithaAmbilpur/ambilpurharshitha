@@ -1,0 +1,208 @@
+@startuml
+' Title
+title AML Transaction Monitoring — End to End (Wire / B2B) - Activity Diagram
+
+' Legend (notation)
+note left
+  Legend:
+   • Rounded box = Activity
+   • Diamond = Decision
+   • fork/end fork = Parallel flows
+   • swimlanes separate responsibilities
+   • Notes = specifications (validation, SLAs, KPIs)
+end note
+
+' === Swimlane: Customer / Channel ===
+|Customer / Corporate|
+start
+:Authenticate user (MFA, OAuth2 token);
+note right: Security: TLS 1.2+, OAuth2/OIDC; MFA required
+
+:Initiate Payment (wire / B2B) with payload;
+note right: Input fields: sender_id, sender_acct, beneficiary_name, beneficiary_acct, amount, currency, value_date, purpose, payment_id
+
+:Client-side validation (format, required fields);
+if (Client validation OK?) then (yes)
+  :Submit payment request;
+else (no)
+  :Return validation error to originator;
+  stop
+endif
+
+' === Swimlane: Payment Gateway / Frontend ===
+|Payment Gateway / Frontend|
+:Receive payment request;
+:Basic sanctions pre-screen (fast-match);
+note right: Quick lookups against high-risk watchlists (exact-match) to block immediate send
+
+:Perform anti-fraud pre-checks (velocity, blocklist);
+if (Fraud block?) then (yes)
+  :Reject & notify customer; Log event;
+  stop
+endif
+
+:Enrich message metadata (channel, IP, geo, headers);
+:Transform message => SWIFT / ISO20022 canonical format;
+:Attach unique messageId, hash, timestamp;
+note right: Message spec: ISO20022 PACS.008 mapping to canonical model
+
+fork
+  ' Flow A: Send to Payment Rail
+  :Send to Payment Rail (Fedwire/SWIFT/Core Bank API);
+  note right: Use secure TLS & API gateway. SLA: 500ms - 5s depending on rail
+
+fork again
+  ' Flow B: Publish event to integration layer (async)
+  |Message Broker / Integration|
+  :Publish event to Kafka topic "payments.raw" (msgId, hash, source);
+  note right: Kafka retention 7 days; ensure at-least-once semantics
+end fork
+
+' === Swimlane: Payment Processing (Core) ===
+|Payment Processing / Core Banking|
+:Persist provisional payment record (status = PENDING);
+:Reserve/authorize funds (if required);
+if (Funds insuff.) then (no)
+  :Decline payment; send failure notification;
+  -> [Customer / Corporate]  ' (optional feedback loop)
+  stop
+endif
+:Mark for settlement (status = READY_FOR_SETTLEMENT);
+
+' === Swimlane: Integration / Ingestion ===
+|Integration / Ingestion|
+:Consume "payments.raw" topic;
+note right: Dedup by messageId/hash; idempotency ensured
+:Write audit-log entry (immutable);
+
+:Publish to "payments.amltopic" for monitoring;
+
+' === Swimlane: Data Processing / ETL ===
+|Data Processing / ETL|
+:Consume AML topic;
+:Schema validation & mandatory field checks;
+note right: Validation rules - mandatory: messageId, amount, currency, senderAcct, beneficiaryAcct, timestamp
+
+if (Schema/mandatory fields OK?) then (yes)
+  :Standardize fields to canonical model;
+  :Enrich with KYC/Profile (call KYC svc) -> customerRiskScore;
+  :Look up sanctions/speech lists (exact + fuzzy);
+  :Fetch historical transaction aggregates (24h, 7d, 30d) for sender/beneficiary;
+  :Build transaction context bundle (evidence for case);
+  note right: Enrichment latency target: < 2s per tx (parallelized lookups)
+else (no)
+  :Write to Dead-Letter Queue (DLQ);
+  :Alert DataOps (inc. sample payload & error);
+  stop
+endif
+
+fork
+  ' parallel: archival & analytics
+  :Store enriched transaction in Data Lake (raw + canonical + context);
+fork again
+  :Send enriched event to AML Engine Topic;
+end fork
+
+' === Swimlane: AML Monitoring Engine ===
+|AML Monitoring Engine|
+:Consume enriched events;
+note right: Engine components: Rules Engine (Drools / in-house), Model Serving (TF/Sklearn), Graph Analytics (Neo4j)
+fork
+  :Apply Static Rules (hard thresholds, exact sanction hit);
+fork again
+  :Apply Dynamic Rules (configurable, time-windowed rules, anomaly patterns);
+fork again
+  :Run ML/Anomaly Scoring (behavioral models, graph-based risk score);
+end fork
+
+:Aggregate rule hits & model scores -> compute compositeRiskScore;
+note right: Composite scoring: weighted sum; thresholds: High>=0.9, Medium 0.6-0.9, Low <0.6
+
+if (compositeRiskScore >= alertThreshold OR sanctionExactMatch?) then (Yes)
+  :Generate Alert record (alertId, priority, evidence bundle);
+  note right: Alert schema: alertId, txId, score, implicatedEntities, ruleHits, timestamps, links to historic txs
+else (No)
+  :Flag transaction CLEARED (log & metrics);
+  -> [Settlement & Reconciliation]  ' proceed to settlement downstream
+endif
+
+' === Alert Branch ===
+if (Alert generated?) then (Yes)
+  |Case Management & Triage|
+  :Auto-triage (assign analyst based on risk/queue rules);
+  note right: Triage rules: high-risk -> senior analyst; auto-attach KYC & network graph snapshot
+
+  :Create Case (status = NEW) with evidence links;
+  :Auto-prioritize & assign SLA (e.g., initial review within 24h for high);
+  :Send alert notification to assigned analyst/team;
+
+  fork
+    :Automated secondary enrichment (sanctions watchlist deep match, PEP lookup, adverse media);
+  fork again
+    :Auto-run link-analysis (graph expansion to 2 hops);
+  end fork
+
+  :Analyst performs manual review (view evidence, run ad-hoc queries);
+  if (Analyst confirms suspicious?) then (Yes)
+    :Open Investigation (collect additional evidence);
+    if (Requires escalation?) then (Yes)
+      :Escalate to Senior Compliance / Legal;
+    endif
+    :Prepare SAR (pre-fill from evidence bundle);
+    :SAR review with Legal & Compliance checklist;
+    if (SAR approved?) then (Yes)
+      :File SAR to Regulator (secure channel: API/SFTP/Regulatory portal);
+      note right: Ensure secure transport, encryption-at-rest; record filing timestamp
+      :Mark Case -> SAR_FILED;
+    else (No)
+      :Hold case for more evidence; set reminder SLA (e.g., 48h)
+    endif
+    :Update investigators & submit audit trail entries;
+    :Trigger business holds/alerts where needed (e.g., freeze account pending investigation);
+  else (No)
+    :Mark case as FALSE POSITIVE; Close Case;
+    :Record analyst feedback (reason codes) to feedback store;
+  endif
+
+  :Push feedback to Model/Rules Tuning Queue (feedback loop);
+  note right: Feedback captured: FP/TP label, rule hits removed, model retrain batch
+
+endif
+
+' === Swimlane: Compliance & Reporting ===
+|Compliance & Reporting|
+:Update compliance dashboards (real-time KPIs);
+note right: KPIs: alerts/day, time-to-first-review, SARs filed, FP rate, system latency
+:Generate scheduled reports (daily/weekly/monthly);
+:Maintain audit logs (WORM) and retention policy (7+ years);
+
+' === Swimlane: Ops / Infra / Monitoring ===
+|Ops / Infra|
+:Monitor system health (throughput, latency, errors);
+if (latency or error threshold breached?) then (Yes)
+  :Create incident & notify SRE (PagerDuty);
+  :Auto-scale components (k8s autoscaler) or failover to backup;
+endif
+
+if (AML Engine unavailable?) then (Yes)
+  :Buffer events in Kafka; route to temporary holding queue;
+  :Alert SRE; if prolonged -> divert to manual review queue;
+endif
+
+' === Swimlane: Settlement & Reconciliation ===
+|Settlement & Reconciliation|
+:Consume Settlement Queue (only CLEARED txns & SAR-cleared);
+:Finalize settlement (post to ledger);
+:Run reconciliation job (compare payment records vs settlement legs);
+if (Mismatch found?) then (Yes)
+  :Create settlement exception case; notify Ops & Treasury;
+else (No)
+  :Mark transaction SETTLED;
+endif
+
+' === End & housekeeping ===
+:Archive transaction & case artifacts to cold storage (retention policy enforced);
+note right: Retention & privacy: PII minimization, encryption, RBAC, GDPR/CCPA considerations
+
+stop
+@enduml
